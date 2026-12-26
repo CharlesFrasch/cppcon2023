@@ -24,7 +24,8 @@ public:
     explicit Fifo5b(size_type capacity, Alloc const& alloc = Alloc{})
         : Alloc{alloc}
         , mask_{capacity - 1}
-        , ring_{allocator_traits::allocate(*this, capacity)} {
+        , ring_{allocator_traits::allocate(*this, capacity)}
+        , pushLimit_{capacity} {
         assert((capacity & mask_) == 0);
     }
 
@@ -39,8 +40,8 @@ public:
 
     /// Returns the number of elements in the fifo
     auto size() const noexcept {
-        auto pushCursor = pushCursorRef_.load(std::memory_order_relaxed);
-        auto popCursor = popCursorRef_.load(std::memory_order_relaxed);
+        auto pushCursor = CursorRefType{pushCursor_}.load(std::memory_order_relaxed);
+        auto popCursor = CursorRefType{popCursor_}.load(std::memory_order_relaxed);
 
         assert(popCursor <= pushCursor);
         return pushCursor - popCursor;
@@ -82,7 +83,7 @@ public:
 
         ~pusher_t() {
             if (fifo_) {
-                fifo_->pushCursorRef_.store(cursor_ + 1, std::memory_order_release);
+                CursorRefType{fifo_->pushCursor_}.store(cursor_ + 1, std::memory_order_release);
             }
         }
 
@@ -123,11 +124,11 @@ public:
     /// Optionally push one object onto a file via a pusher.
     /// @return a pointer to pusher_t.
     pusher_t push() noexcept {
-        auto pushCursor = pushCursor_;
-        if (full(pushCursor, popCursorCached_)) {
-            // popCursorCached_ = popCursor_.load(std::memory_order_acquire);
-            popCursorCached_ = popCursorRef_.load(std::memory_order_acquire);
-            if (full(pushCursor, popCursorCached_)) {
+        auto pushCursor = CursorRefType{pushCursor_}.load(std::memory_order_relaxed);
+        if (pushCursor == pushLimit_) [[unlikely]] {
+            auto popCursor = CursorRefType{popCursor_}.load(std::memory_order_acquire);
+            pushLimit_ = popCursor + capacity();
+            if (pushCursor == pushLimit_) [[unlikely]] {
                 return pusher_t{};
             }
         }
@@ -137,11 +138,17 @@ public:
     /// Push one object onto the fifo.
     /// @return `true` if the operation is successful; `false` if fifo is full.
     auto push(T const& value) noexcept {
-        if (auto pusher = push(); pusher) {
-            pusher = value;
-            return true;
+        auto pushCursor = CursorRefType{pushCursor_}.load(std::memory_order_relaxed);
+        if (pushCursor == pushLimit_) [[unlikely]] {
+            auto popCursor = CursorRefType{popCursor_}.load(std::memory_order_acquire);
+            pushLimit_ = popCursor + capacity();
+            if (pushCursor == pushLimit_) [[unlikely]] {
+                return false;
+            }
         }
-        return false;
+        std::memcpy(element(pushCursor), std::addressof(value), ValueSizeTraits<value_type>::size(value));
+        CursorRefType{pushCursor_}.store(pushCursor + 1, std::memory_order_release);
+        return true;
     }
 
     /// An RAII proxy object returned by pop(). Allows the caller to
@@ -170,7 +177,7 @@ public:
 
         ~popper_t() {
             if (fifo_) {
-                fifo_->popCursorRef_.store(cursor_ + 1, std::memory_order_release);
+                CursorRefType{fifo_->popCursor_}.store(cursor_ + 1, std::memory_order_release);
             }
         }
 
@@ -201,10 +208,10 @@ public:
     friend popper_t;
 
     auto pop() noexcept {
-        auto popCursor = popCursor_;
-        if (empty(pushCursorCached_, popCursor)) {
-            pushCursorCached_ = pushCursorRef_.load(std::memory_order_acquire);
-            if (empty(pushCursorCached_, popCursor)) {
+        auto popCursor = CursorRefType{popCursor_}.load(std::memory_order_relaxed);
+        if (empty(pushCursorCached_, popCursor)) [[unlikely]] {
+            pushCursorCached_ = CursorRefType{pushCursor_}.load(std::memory_order_acquire);
+            if (empty(pushCursorCached_, popCursor)) [[unlikely]] {
                 return popper_t{};
             }
         }
@@ -214,18 +221,19 @@ public:
     /// Pop one object from the fifo.
     /// @return `true` if the pop operation is successful; `false` if fifo is empty.
     auto pop(T& value) noexcept {
-        if (auto popper = pop(); popper) {
-            value = *popper;
-            return true;
+        auto popCursor = CursorRefType{popCursor_}.load(std::memory_order_relaxed);
+        if (empty(pushCursorCached_, popCursor)) [[unlikely]] {
+            pushCursorCached_ = CursorRefType{pushCursor_}.load(std::memory_order_acquire);
+            if (empty(pushCursorCached_, popCursor)) [[unlikely]] {
+                return false;
+            }
         }
-        return false;
+        value = *element(popCursor);
+        CursorRefType{popCursor_}.store(popCursor + 1, std::memory_order_release);
+        return true;
     }
 
 private:
-    auto full(size_type pushCursor, size_type popCursor) const noexcept {
-        assert(popCursor <= pushCursor);
-        return (pushCursor - popCursor) == capacity();
-    }
     static auto empty(size_type pushCursor, size_type popCursor) noexcept {
         return pushCursor == popCursor;
     }
@@ -245,15 +253,13 @@ private:
     static constexpr auto hardware_destructive_interference_size = size_type{64};
 
     /// Loaded and stored by the push thread; loaded by the pop thread
-    alignas(hardware_destructive_interference_size) CursorType pushCursor_{};
-    CursorRefType pushCursorRef_{pushCursor_};
+    alignas(hardware_destructive_interference_size) mutable CursorType pushCursor_{};
 
-    /// Exclusive to the push thread
-    alignas(hardware_destructive_interference_size) size_type popCursorCached_{};
+    /// Exclusive to the push thread (cached popCursor + capacity)
+    alignas(hardware_destructive_interference_size) size_type pushLimit_;
 
     /// Loaded and stored by the pop thread; loaded by the push thread
-    alignas(hardware_destructive_interference_size) CursorType popCursor_{};
-    CursorRefType popCursorRef_{popCursor_};
+    alignas(hardware_destructive_interference_size) mutable CursorType popCursor_{};
 
     /// Exclusive to the pop thread
     alignas(hardware_destructive_interference_size) size_type pushCursorCached_{};
